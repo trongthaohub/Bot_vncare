@@ -566,12 +566,13 @@ async def process_filter_file(
     stop_requested = False
     last_edit = 0.0
 
-    def _levels(patients: list) -> set[str]:
-        levels = set()
+    def _levels(patients: list) -> dict[str, int]:
+        """Đếm số bệnh nhân khớp đúng tên tỉnh / chỉ khớp địa giới mới."""
+        levels: dict[str, int] = {}
         for p in patients:
             lvl = provinces.address_match_level(p.get("dia_chi", ""), province)
             if lvl:
-                levels.add(lvl)
+                levels[lvl] = levels.get(lvl, 0) + 1
         return levels
 
     async def _check_inner(acc: dict) -> dict:
@@ -608,10 +609,13 @@ async def process_filter_file(
                 if last_res and last_res.get("success"):
                     levels = _levels(last_res.get("patients", []))
                     if levels:
+                        # Một địa chỉ cũ sót lại không đủ để gọi cả tài khoản là
+                        # "đúng tên tỉnh": lấy theo số đông trong mẫu.
+                        strict_n = levels.get("strict", 0)
+                        merged_n = levels.get("merged", 0)
                         return {
                             "ok": True,
-                            # Ưu tiên báo "strict" nếu có ít nhất 1 bệnh nhân đúng tên tỉnh.
-                            "level": "strict" if "strict" in levels else "merged",
+                            "level": "strict" if strict_n >= merged_n else "merged",
                             "url": last_res.get("url") or cand["url"],
                             "hospital": cand["name"],
                             "account": acc,

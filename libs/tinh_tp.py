@@ -23,6 +23,8 @@ PROVINCE_ALIASES = {
 # thành "Tỉnh Khánh Hòa", Đắk Nông thành "Tỉnh Lâm Đồng"). Bảng này để vẫn
 # lọc được khi người dùng chọn tỉnh cũ: địa chỉ khớp tên cũ (dữ liệu chưa
 # chuyển) hoặc tên tỉnh mới chứa tỉnh đó (dữ liệu đã chuyển).
+# address_match_level đọc bảng theo CẢ HAI CHIỀU (xem merged_old_names): chọn
+# tỉnh mới vẫn lọc được bệnh nhân còn ghi tên tỉnh cũ.
 MERGED_INTO = {
     # Miền Bắc
     "ha giang": "Tuyên Quang",
@@ -193,28 +195,133 @@ def province_search_names(province: dict) -> set[str]:
     return names
 
 
-def _address_has(addr: str, candidate: str) -> bool:
-    pattern = rf"(?<![a-z0-9]){re.escape(candidate)}(?![a-z0-9])"
-    return bool(re.search(pattern, addr))
+# Tiền tố cấp tỉnh/thành phố trực thuộc TW. "TP." đứng một mình thường là
+# thành phố thuộc tỉnh (vd "TP.Bắc Kạn" nằm trong tỉnh Thái Nguyên) nên chỉ
+# được tính khi nó là đoạn cuối của địa chỉ.
+_PROVINCE_PREFIXES = ("tinh ", "thanh pho ")
+_CITY_PREFIXES = ("tp. ", "tp ")
+
+# Tách đoạn địa chỉ theo dấu phẩy/chấm phẩy, và tách cả trường hợp dính liền
+# kiểu "Phường Bắc Kạn-Tỉnh Thái Nguyên".
+_SEGMENT_SPLIT_RE = re.compile(r"[,;]|\s*-\s*(?=(?:tinh|thanh pho|tp\.?)\s)")
+
+_KNOWN_TOKENS: set[str] | None = None
+
+
+def _strip_province_prefix(text: str) -> str:
+    for prefix in _PROVINCE_PREFIXES + _CITY_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix):].strip()
+    return text
+
+
+def province_token(value: str) -> str:
+    """Tên tỉnh đã chuẩn hoá, bỏ dấu và bỏ tiền tố.
+
+    ``"Tỉnh Thái Nguyên"`` → ``"thai nguyen"``. Dùng để so khớp tên tỉnh đọc
+    được từ DIACHI với danh mục tỉnh.
+    """
+    return _strip_province_prefix(normalize_text(value))
+
+
+def _known_province_tokens() -> set[str]:
+    """Mọi tên tỉnh/thành ở cấp tỉnh, đã bỏ dấu và bỏ tiền tố."""
+    global _KNOWN_TOKENS
+    if _KNOWN_TOKENS is not None:
+        return _KNOWN_TOKENS
+
+    values: list[str] = list(MERGED_INTO.values())
+    for province in load_provinces():
+        values.append(province.get("name", ""))
+        values.append(province.get("name_with_type", ""))
+    for aliases in PROVINCE_ALIASES.values():
+        values.extend(aliases)
+
+    tokens = {_strip_province_prefix(normalize_text(value)) for value in values}
+    tokens.discard("")
+    _KNOWN_TOKENS = tokens
+    return tokens
+
+
+def province_in_address(address: str) -> str | None:
+    """Tên tỉnh/thành ở cấp tỉnh có trong DIACHI, hoặc None.
+
+    Địa chỉ Việt Nam ghi tỉnh ở cuối, nhưng tên tỉnh còn xuất hiện ở cấp
+    quận/phường (vd "Phường Bắc Kạn, Tỉnh Thái Nguyên"). Vì vậy chỉ lấy đoạn
+    cấp tỉnh **cuối cùng**: đoạn có tiền tố "Tỉnh/Thành phố" (hoặc "TP." khi
+    đứng cuối), hay đoạn cuối trùng đúng tên một tỉnh.
+    """
+    addr = normalize_text(address)
+    if not addr:
+        return None
+
+    segments = [part.strip() for part in _SEGMENT_SPLIT_RE.split(addr) if part.strip()]
+    found: str | None = None
+    last = len(segments) - 1
+
+    for index, segment in enumerate(segments):
+        name = segment
+        stripped = False
+        for prefix in _PROVINCE_PREFIXES:
+            if name.startswith(prefix):
+                name = name[len(prefix):].strip()
+                stripped = True
+                break
+        if not stripped and index == last:
+            for prefix in _CITY_PREFIXES:
+                if name.startswith(prefix):
+                    name = name[len(prefix):].strip()
+                    stripped = True
+                    break
+
+        if stripped:
+            found = name or None
+        elif index == last and name in _known_province_tokens():
+            found = name
+
+    return found
+
+
+def merged_old_names(province: dict) -> set[str]:
+    """Tên các tỉnh CŨ đã sáp nhập vào tỉnh đang chọn (chiều ngược MERGED_INTO).
+
+    Dùng khi người dùng chọn tỉnh MỚI: dữ liệu bệnh nhân chưa chuyển vẫn ghi
+    tên tỉnh cũ, vẫn phải lọc ra được. Chọn tỉnh CŨ (đã bị sáp nhập) thì trả
+    về rỗng — chiều đó do ``province_search_names`` lo.
+    """
+    name = normalize_text(province.get("name", ""))
+    target = normalize_text(MERGED_INTO.get(name) or name)
+    if target != name:
+        return set()
+    olds = {
+        normalize_text(old)
+        for old, new in MERGED_INTO.items()
+        if normalize_text(new) == target
+    }
+    olds.discard(target)
+    olds.discard("")
+    return olds
 
 
 def address_match_level(address: str, province: dict) -> str | None:
     """"strict" | "merged" | None.
 
     - strict: DIACHI ghi đúng tên tỉnh người dùng chọn.
-    - merged: DIACHI chỉ ghi tên tỉnh MỚI chứa tỉnh đó (dữ liệu đã sáp nhập
-      01/07/2025 nên không còn phân biệt được ở mức tỉnh).
+    - merged: DIACHI ghi tên tỉnh KHÁC nhưng cùng địa giới sau sáp nhập
+      01/07/2025 — chọn tỉnh cũ mà dữ liệu đã chuyển sang tỉnh mới (Bắc Kạn →
+      Thái Nguyên), hoặc chọn tỉnh mới mà dữ liệu còn tên tỉnh cũ.
     """
-    addr = normalize_text(address)
-    if not addr:
+    found = province_in_address(address)
+    if not found:
         return None
+
     strict = province_strict_names(province)
-    for candidate in strict:
-        if _address_has(addr, candidate):
-            return "strict"
-    for candidate in province_search_names(province) - strict:
-        if _address_has(addr, candidate):
-            return "merged"
+    if found in strict:
+        return "strict"
+
+    merged = (province_search_names(province) - strict) | merged_old_names(province)
+    if found in merged:
+        return "merged"
     return None
 
 
