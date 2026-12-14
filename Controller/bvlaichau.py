@@ -831,6 +831,7 @@ async def export_hospital_patients_excel(
 
             async with probe_sem:
                 last_error = None
+                last_records = 0
                 for attempt in range(1, 4):
                     try:
                         res = await get_patients_by_room(
@@ -845,15 +846,39 @@ async def export_hospital_patients_excel(
                             rows=10,
                             fetch_all=False,
                         )
-                        if not res or not res.get("patients"):
-                            return p_name, False, 0, None
-                        first_raw = res["patients"][0].get("raw", {})
+                        if not res:
+                            raise ValueError("RestService trả về rỗng")
+                        records = int(res.get("records") or 0)
+                        last_records = records
+                        patients = res.get("patients") or []
+                        if not patients:
+                            # `records > 0` mà trang probe rỗng là lỗi tạm thời
+                            # của server (đã gặp: trang 1 trả 0 dòng sau ~48s),
+                            # không phải procedure không có dữ liệu. Ném để
+                            # vòng lặp thử lại thay vì loại bỏ procedure.
+                            raise ValueError(
+                                f"trang probe rỗng nhưng API báo {records:,} bản ghi"
+                            )
+                        first_raw = patients[0].get("raw", {})
                         is_valid = has_required_patient_fields(first_raw)
-                        return p_name, is_valid, res.get("records", 0), res
+                        log.debug(
+                            f"Probe {p_name}: records={records:,}, "
+                            f"rows={len(patients)}, schema bệnh nhân={is_valid}"
+                        )
+                        return p_name, is_valid, records, res
                     except Exception as e:
                         last_error = e
                         if attempt < 3:
                             await asyncio.sleep(attempt * 2)
+                # Hết lượt thử mà server vẫn khẳng định có dữ liệu: vẫn đưa
+                # procedure vào danh sách tải đầy đủ (bước tải có retry riêng
+                # theo từng trang) thay vì báo "không có procedure có dữ liệu".
+                if last_records > 0:
+                    log.warning(
+                        f"Probe {p_name}: không lấy được dòng nào sau 3 lần thử "
+                        f"nhưng API báo {last_records:,} bản ghi; vẫn tải toàn bộ"
+                    )
+                    return p_name, True, last_records, None
                 # Một số procedure trong menu không phải API danh sách bệnh
                 # nhân; chỉ ghi debug để không gây hiểu nhầm trong log vận hành.
                 log.debug(f"Probe procedure {p_name} lỗi sau 3 lần thử: {last_error}")
@@ -927,6 +952,34 @@ async def export_hospital_patients_excel(
         )
         full_results = await asyncio.gather(*full_tasks)
 
+        # Probe có thể loại sạch mọi procedure khi server trả trang 1 rỗng cho
+        # cả menu dù tài khoản vẫn có quyền tiếp nhận. Khi đó thử tải thẳng
+        # các procedure ngoại trú cốt lõi theo thứ tự và nhận procedure đầu
+        # tiên trả về danh sách bệnh nhân hợp lệ.
+        if not procs_to_fetch:
+            fallback_names = ["NGT.002", "NGT.001.BVTM.01"]
+            log.warning(
+                "Probe không tìm được procedure có dữ liệu; thử tải trực tiếp: "
+                + ", ".join(fallback_names)
+            )
+            full_results = []
+            for f_name in fallback_names:
+                if stop_requested and stop_requested():
+                    break
+                f_result = await _fetch_full_proc((f_name, 0, None))
+                f_res = f_result[1]
+                if f_res and f_res.get("patients"):
+                    log.info(
+                        f"Fallback {f_name}: tải được {len(f_res['patients']):,} bản ghi "
+                        f"(API báo {int(f_res.get('records') or 0):,})"
+                    )
+                    full_results = [f_result]
+                    procs_to_fetch = [
+                        (f_name, int(f_res.get("records") or 0), None)
+                    ]
+                    break
+                log.warning(f"Fallback {f_name} không có dữ liệu bệnh nhân")
+
         matching_procs_data = []
         valid_proc_names = []
         expected_records = 0
@@ -937,15 +990,26 @@ async def export_hospital_patients_excel(
             if not res:
                 continue
             patients_list = res.get("patients", [])
-            if patients_list:
-                log.info(f"Procedure {p_name} khớp trường bệnh nhân: {len(patients_list)} bản ghi")
-                valid_proc_names.append(p_name)
-                matching_procs_data.append([p["raw"] for p in patients_list])
-                expected_records = max(expected_records, int(res.get("records") or 0))
-                missing_records = max(missing_records, int(res.get("missing") or 0))
-                reason = res.get("partial_reason")
-                if reason and reason not in partial_reasons:
-                    partial_reasons.append(reason)
+            raw_list = [
+                p.get("raw") for p in patients_list if isinstance(p.get("raw"), dict)
+            ]
+            if not raw_list:
+                continue
+            # Menu có thể chứa procedure thống kê/tổng hợp trả schema khác;
+            # chỉ nhận danh sách có trường bệnh nhân để không tạo file rỗng cột.
+            if not has_required_patient_fields(raw_list[0]):
+                log.warning(
+                    f"Bỏ procedure {p_name}: schema không phải danh sách bệnh nhân"
+                )
+                continue
+            log.info(f"Procedure {p_name} khớp trường bệnh nhân: {len(raw_list)} bản ghi")
+            valid_proc_names.append(p_name)
+            matching_procs_data.append(raw_list)
+            expected_records = max(expected_records, int(res.get("records") or 0))
+            missing_records = max(missing_records, int(res.get("missing") or 0))
+            reason = res.get("partial_reason")
+            if reason and reason not in partial_reasons:
+                partial_reasons.append(reason)
 
         # 4. Hợp nhất và khử trùng lặp toàn bộ bệnh nhân từ tất cả các procedure hợp lệ
         all_merged_raw = []
