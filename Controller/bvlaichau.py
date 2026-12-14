@@ -66,9 +66,12 @@ DATE_OPTIONS = {
 }
 
 # Curl của giao diện dùng rows=20, nhưng xuất toàn bộ 300.000 bản ghi với
-# 200 dòng/trang sẽ tạo hơn 1.500 request. 1.000 dòng/trang giảm còn khoảng
-# 300 request mà vẫn tránh payload quá lớn như rows=5.000.
-EXPORT_PAGE_ROWS = 1000
+# 200 dòng/trang sẽ tạo hơn 1.500 request. Đo trên bvvinhphuc (130.000 bản
+# ghi, 01/01/2026 → nay): mỗi trang tốn ~14-20s bất kể `rows` vì server quét
+# toàn bộ kết quả cho từng request, nên trang lớn gần như miễn phí về thời
+# gian mà giảm mạnh số "cửa sổ" phân trang. rows=1.000 → 131 trang và 1.237
+# bản ghi trùng (offset trượt); rows=20.000 → 7 trang, không trùng.
+EXPORT_PAGE_ROWS = 20000
 
 
 def resolve_date_range(
@@ -309,8 +312,12 @@ async def get_patients_by_room(
         raise RuntimeError(f"Không lấy được dữ liệu trang {page}: {last_error}")
 
     records = int(data.get("records", 0))
-    total_pages = int(data.get("total", 1))
+    total_pages = int(data.get("total", 1)) or 1
     raw_rows = list(data.get("rows", []))
+
+    partial_reason = None
+    failed_pages: list[int] = []
+    stopped = [False]
 
     # Nếu yêu cầu fetch_all và có nhiều trang, tải đồng thời đa luồng (parallel async) tất cả các trang còn lại
     if fetch_all and total_pages > 1:
@@ -318,14 +325,20 @@ async def get_patients_by_room(
         # chục nghìn bản ghi; mỗi trang vẫn có retry riêng.
         sem = asyncio.Semaphore(10)
         completed_pages = [1]
-        failed_pages = []
-        stopped = [False]
+        page_batches: dict[int, list] = {1: raw_rows}
+
+        def _expected_rows(p_idx: int) -> int:
+            """Số bản ghi trang `p_idx` phải trả về, tính từ `records` của lần gọi đầu."""
+            if records <= 0:
+                return rows
+            return max(0, min(rows, records - (p_idx - 1) * rows))
 
         async def _fetch_single_page(p_idx: int):
+            """Trả (chỉ số trang, batch). Batch None nghĩa là trang lỗi hẳn sau 3 lần thử."""
             async with sem:
                 if stop_requested and stop_requested():
                     stopped[0] = True
-                    return p_idx, []
+                    return p_idx, None
                 page_params = dict(params)
                 page_params["page"] = str(p_idx)
                 page_params["nd"] = str(int(time.time() * 1000) + p_idx)
@@ -362,24 +375,116 @@ async def get_patients_by_room(
                             await asyncio.sleep(attempt * 2)
                 failed_pages.append(p_idx)
                 log.warning(f"Lỗi tải trang {p_idx} procedure {procedure_name} sau 3 lần thử: {last_page_error}")
-                return p_idx, []
+                return p_idx, None
 
-        page_tasks = [_fetch_single_page(p) for p in range(2, total_pages + 1)]
-        page_results = await asyncio.gather(*page_tasks)
-        page_results.sort(key=lambda x: x[0])
-        for _, rows_batch in page_results:
-            raw_rows.extend(rows_batch)
-        if failed_pages and not stopped[0]:
-            raise RuntimeError(
-                f"Không tải được {len(failed_pages)}/{total_pages - 1} trang dữ liệu "
-                f"(trang: {', '.join(map(str, sorted(failed_pages)[:10]))})"
+        async def _sweep(pages: list[int]) -> None:
+            """Tải một lượt các trang được yêu cầu và giữ batch dài nhất cho mỗi trang."""
+            results = await asyncio.gather(*[_fetch_single_page(p) for p in pages])
+            for p_idx, batch in results:
+                if batch is None:
+                    continue
+                if len(batch) >= len(page_batches.get(p_idx) or []):
+                    page_batches[p_idx] = batch
+
+        await _sweep(list(range(2, total_pages + 1)))
+
+        # Một số RestService giới hạn số dòng mỗi trang thấp hơn `rows` nhưng
+        # vẫn tính `total` theo `rows`; khi đó phải mở rộng số trang theo cỡ
+        # trang thực tế mới phủ hết `records`, nếu không sẽ xuất thiếu hàng
+        # chục nghìn bản ghi mà không có dấu hiệu lỗi.
+        observed = max((len(b) for b in page_batches.values()), default=0)
+        if observed and records > observed * total_pages:
+            needed_pages = -(-records // observed)
+            log.info(
+                f"Server trả tối đa {observed:,} dòng/trang thay vì {rows:,}; "
+                f"mở rộng từ {total_pages} lên {needed_pages} trang (procedure {procedure_name})"
             )
-        if records > 0 and len(raw_rows) < records and not stopped[0]:
-            raise RuntimeError(
-                f"API chỉ trả {len(raw_rows):,}/{records:,} bản ghi sau khi tải đủ các trang"
+            extra_pages = list(range(total_pages + 1, needed_pages + 1))
+            total_pages = needed_pages
+            await _sweep(extra_pages)
+
+        def _short_pages() -> list[int]:
+            """Các trang trả thiếu so với cỡ trang thực tế (trang 1/trang lỗi tính là thiếu)."""
+            observed = max((len(b) for b in page_batches.values()), default=0)
+            effective = min(rows, observed) if observed else rows
+            return sorted(
+                p for p in range(1, total_pages + 1)
+                if len(page_batches.get(p) or []) < min(effective, _expected_rows(p))
             )
+
+        # RestService thỉnh thoảng trả `rows` rỗng hoặc thiếu cho một trang dù
+        # `records` không đổi (đã gặp trang 1 trả 0 dòng sau ~48s). Tải lại
+        # đúng những trang đó, tối đa 2 lượt, trước khi chấp nhận dữ liệu
+        # thiếu: bỏ cả procedure chỉ vì vài trang ngắn là mất trắng phần đã tải.
+        for retry_pass in range(1, 3):
+            if stopped[0]:
+                break
+            retry_pages = _short_pages()
+            if not retry_pages:
+                break
+            log.info(
+                f"Lượt tải lại {retry_pass}: {len(retry_pages)} trang thiếu dữ liệu "
+                f"procedure {procedure_name}: {', '.join(map(str, retry_pages[:10]))}"
+                + ("..." if len(retry_pages) > 10 else "")
+            )
+            await _sweep(retry_pages)
+
+        raw_rows = []
+        for p_idx in range(1, total_pages + 1):
+            raw_rows.extend(page_batches.get(p_idx) or [])
+        failed_pages = [p for p in range(2, total_pages + 1) if p not in page_batches]
+
+        # Khử bản ghi trùng sinh ra do offset lệch giữa các trang. Chỉ dựa
+        # trên KHAMBENHID vì mã lượt khám là duy nhất; MABENHNHAN lặp lại
+        # với bệnh nhân tái khám nên không dùng làm khóa.
+        if len(raw_rows) > 1:
+            seen_visits = set()
+            deduped = []
+            for row in raw_rows:
+                visit_id = row.get("KHAMBENHID") if isinstance(row, dict) else None
+                visit_id = str(visit_id).strip() if visit_id is not None else ""
+                if visit_id:
+                    if visit_id in seen_visits:
+                        continue
+                    seen_visits.add(visit_id)
+                deduped.append(row)
+            if len(deduped) != len(raw_rows):
+                log.info(
+                    f"Procedure {procedure_name}: bỏ {len(raw_rows) - len(deduped):,} bản ghi trùng "
+                    f"do phân trang lệch offset, còn {len(deduped):,} bản ghi"
+                )
+            raw_rows = deduped
 
     patients = [_clean_patient(p) for p in raw_rows]
+    fetched_count = len(patients)
+    missing = max(0, records - fetched_count) if fetch_all else 0
+
+    # Dữ liệu vẫn thay đổi trong lúc tải nên lệch vài dòng so với `records`
+    # (ảnh chụp ở trang 1) là bình thường; chỉ báo thiếu khi vượt 0,1%.
+    tolerance = max(10, records // 1000)
+
+    if stopped[0]:
+        partial_reason = "user_stop"
+    elif failed_pages:
+        partial_reason = "api_error"
+    elif missing > tolerance:
+        partial_reason = "api_short"
+
+    if partial_reason == "api_error":
+        log.warning(
+            f"Procedure {procedure_name}: không tải được {len(failed_pages)}/{total_pages - 1} trang "
+            f"(trang: {', '.join(map(str, failed_pages[:10]))}); dùng {fetched_count:,} bản ghi đã tải"
+        )
+    elif partial_reason == "api_short":
+        log.warning(
+            f"Procedure {procedure_name}: API báo {records:,} bản ghi nhưng chỉ trả {fetched_count:,} "
+            f"(thiếu {missing:,}) sau khi tải lại các trang ngắn; dùng dữ liệu đã có"
+        )
+    elif missing:
+        log.info(
+            f"Procedure {procedure_name}: lệch {missing:,}/{records:,} bản ghi so với ảnh chụp ban đầu "
+            f"(trong ngưỡng chấp nhận, coi như đủ)"
+        )
 
     return {
         "room_id": str(room_id),
@@ -389,8 +494,11 @@ async def get_patients_by_room(
         "total_pages": total_pages,
         "page": int(data.get("page", 1)),
         "records": records,
-        "fetched_count": len(patients),
-        "partial": bool(fetch_all and total_pages > 1 and 'stopped' in locals() and stopped[0]),
+        "fetched_count": fetched_count,
+        "missing": missing,
+        "failed_pages": failed_pages,
+        "partial": partial_reason is not None,
+        "partial_reason": partial_reason,
         "patients": patients,
     }
 
@@ -779,6 +887,8 @@ async def export_hospital_patients_excel(
             procs_to_fetch = valid_procs
 
         # 3. Bước 2b: Tải toàn bộ các trang đa luồng song song cho các procedure hợp lệ
+        fetch_errors: list[tuple[str, str]] = []
+
         async def _fetch_full_proc(p_tuple):
             p_name, rec_count, initial_res = p_tuple
             # Nếu tổng số bản ghi <= 10 thì đã có đầy đủ từ bước probe
@@ -807,6 +917,7 @@ async def export_hospital_patients_excel(
                 return p_name, res
             except Exception as e:
                 log.warning(f"Lỗi tải đầy đủ procedure {p_name}: {e}")
+                fetch_errors.append((p_name, str(e)))
                 return p_name, None
 
         full_tasks = [_fetch_full_proc(p) for p in procs_to_fetch]
@@ -818,6 +929,9 @@ async def export_hospital_patients_excel(
 
         matching_procs_data = []
         valid_proc_names = []
+        expected_records = 0
+        missing_records = 0
+        partial_reasons: list[str] = []
 
         for p_name, res in full_results:
             if not res:
@@ -827,6 +941,11 @@ async def export_hospital_patients_excel(
                 log.info(f"Procedure {p_name} khớp trường bệnh nhân: {len(patients_list)} bản ghi")
                 valid_proc_names.append(p_name)
                 matching_procs_data.append([p["raw"] for p in patients_list])
+                expected_records = max(expected_records, int(res.get("records") or 0))
+                missing_records = max(missing_records, int(res.get("missing") or 0))
+                reason = res.get("partial_reason")
+                if reason and reason not in partial_reasons:
+                    partial_reasons.append(reason)
 
         # 4. Hợp nhất và khử trùng lặp toàn bộ bệnh nhân từ tất cả các procedure hợp lệ
         all_merged_raw = []
@@ -835,14 +954,15 @@ async def export_hospital_patients_excel(
             for next_list in matching_procs_data[1:]:
                 all_merged_raw = _merge_patient_records(all_merged_raw, next_list)
 
-        # Không tạo file thành công với 0 dòng. Trường hợp này thường là
-        # RestService timeout/đứt một trang (đặc biệt với mốc từ năm 2025),
-        # và phải quay về bot dưới dạng lỗi để người dùng thử lại thay vì
-        # nhận một file Excel rỗng gây hiểu nhầm.
+        # Không tạo file thành công với 0 dòng. Khi còn dữ liệu thì vẫn xuất
+        # kèm cờ `partial` để bot báo rõ file có thể thiếu bản ghi, thay vì
+        # ném lỗi và bỏ toàn bộ phần đã tải về.
         if not all_merged_raw:
+            detail = "; ".join(f"{name}: {err}" for name, err in fetch_errors)
             raise RuntimeError(
                 "Không nhận được bản ghi bệnh nhân. API có thể đang phản hồi chậm "
                 "hoặc phiên đăng nhập không có quyền/dữ liệu trong khoảng đã chọn."
+                + (f" Chi tiết: {detail}" if detail else "")
             )
 
         if progress_callback:
@@ -859,7 +979,14 @@ async def export_hospital_patients_excel(
         )
         excel_res["total_records"] = len(all_merged_raw)
         excel_res["procedures_matched"] = valid_proc_names
-        excel_res["partial"] = any(r.get("partial") for _, r in full_results if r)
+        excel_res["partial"] = bool(partial_reasons)
+        excel_res["partial_reason"] = partial_reasons[0] if len(partial_reasons) == 1 else (
+            "mixed" if partial_reasons else None
+        )
+        excel_res["partial_reasons"] = partial_reasons
+        excel_res["expected_records"] = expected_records
+        excel_res["missing_records"] = missing_records
+        excel_res["fetch_errors"] = [f"{name}: {err}" for name, err in fetch_errors]
         return excel_res
 
 

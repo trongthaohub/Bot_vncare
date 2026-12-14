@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+import html
 import io
 import json
 import logging
@@ -1314,7 +1315,7 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             context.user_data["export_running"] = False
             log.exception(f"Lỗi khi xuất file Excel cho {disp_name}: {e}")
             await status_msg.edit_text(
-                f"❌ <b>Lỗi trong quá trình xuất file:</b> <code>{e}</code>",
+                f"❌ <b>Lỗi trong quá trình xuất file:</b> <code>{html.escape(str(e))}</code>",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(buttons)
             )
@@ -1327,6 +1328,7 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             filename = exp_res.get("filename", f"[{hosp_name}][{count}].xlsx")
             is_zip = exp_res.get("is_zip", False)
             partial = bool(exp_res.get("partial")) or bool(context.user_data.get("export_stop"))
+            partial_reason = exp_res.get("partial_reason")
             context.user_data["export_running"] = False
 
             # Không gửi file Excel rỗng dưới trạng thái thành công. Controller
@@ -1358,8 +1360,26 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 orig_mb = exp_res.get("original_size", 0) / (1024 * 1024)
                 size_desc += f" <i>(đã nén từ {orig_mb:.1f} MB để tải nhanh)</i>"
 
+            missing_n = int(exp_res.get("missing_records") or 0)
+            expected_n = int(exp_res.get("expected_records") or 0)
+            if partial_reason == "api_short":
+                status_head = (
+                    "⚠️ <b>File có thể THIẾU bản ghi!</b>\n"
+                    f"API báo <b>{expected_n:,}</b> bản ghi, tải được <b>{count:,}</b>"
+                    + (f" (thiếu <b>{missing_n:,}</b>)" if missing_n > 0 else "")
+                    + "\n<i>Các trang thiếu đã được tải lại một lượt. Chạy lại để đối chiếu nếu cần.</i>\n"
+                )
+            elif partial_reason == "api_error":
+                status_head = (
+                    "⚠️ <b>Đã xuất phần dữ liệu tải được (một số trang lỗi)!</b>\n"
+                )
+            elif partial:
+                status_head = "⚠️ <b>Đã dừng và xuất phần dữ liệu đã tải!</b>\n"
+            else:
+                status_head = "✅ <b>Xuất file thành công!</b>\n"
+
             caption = (
-                ("⚠️ <b>Đã dừng và xuất phần dữ liệu đã tải!</b>\n" if partial else "✅ <b>Xuất file thành công!</b>\n")
+                status_head
                 + f"🏥 Bệnh viện: <b>{disp_name}</b>\n"
                 f"📅 Thời gian: <b>{label}</b>\n"
                 f"👥 Tổng số bệnh nhân: <b>{count:,}</b>\n"
@@ -1508,12 +1528,20 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                         size_s += f" <i>(đã nén từ {o_m:.1f} MB)</i>"
 
                     caption = (
-                        f"✅ <b>[{completed_count}/{total_accs}] Xuất file thành công!</b>\n"
-                        f"🏥 Bệnh viện: <b>{disp}</b>\n"
+                        (
+                            f"⚠️ <b>[{completed_count}/{total_accs}] File có thể THIẾU bản ghi!</b>\n"
+                            if exp_res.get("partial")
+                            else f"✅ <b>[{completed_count}/{total_accs}] Xuất file thành công!</b>\n"
+                        )
+                        + f"🏥 Bệnh viện: <b>{disp}</b>\n"
                         f"👤 Tài khoản: <code>{u_name}</code>\n"
                         f"📅 Thời gian: <b>{label}</b>\n"
                         f"👥 Tổng số bệnh nhân: <b>{p_count:,}</b>\n"
-                        f"📁 File: <code>{fname}</code>\n"
+                        + (
+                            f"⚠️ API báo <b>{int(exp_res.get('expected_records') or 0):,}</b> bản ghi\n"
+                            if exp_res.get("partial_reason") == "api_short" else ""
+                        )
+                        + f"📁 File: <code>{fname}</code>\n"
                         f"{size_s}"
                     )
 
