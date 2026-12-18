@@ -1,5 +1,7 @@
 import httpx
 
+from .his_login import his_login, is_his_url
+
 
 # Headers giả lập browser Chrome
 _BROWSER_HEADERS = {
@@ -39,24 +41,35 @@ def is_retryable(result: dict) -> bool:
     return (not result.get("success")) and result.get("error_kind") in _RETRYABLE_KINDS
 
 
-async def login(url: str, username: str, password: str) -> dict:
+async def login(
+    url: str,
+    username: str,
+    password: str,
+    *,
+    captcha: str | None = None,
+) -> dict:
     """
-    Đăng nhập vào hệ thống VnCare.
+    Đăng nhập vào hệ thống VnCare (hoặc VNPTHIS HIS nếu host ``*.vnpthis.vn``).
 
     Args:
         url:      URL gốc của bệnh viện, ví dụ: http://bvlamdong.vncare.vn/vnpthis
+                  hoặc https://yte-lamdong.vnpthis.vn
         username: Tên đăng nhập (txtName)
         password: Mật khẩu (txtPass)
+        captcha:  Mã captcha ảnh (chỉ dùng cho host HIS có captcha ảnh)
 
     Returns:
         dict gồm:
             - success     (bool): Đăng nhập thành công hay không
-            - error_kind  (str):  "ok" | "auth" | "network" | "unexpected"
+            - error_kind  (str):  "ok" | "auth" | "network" | "unexpected" | "captcha_required"
             - message     (str):  Thông báo kết quả
             - cookies     (dict): Cookies phiên làm việc (nếu thành công)
             - status_code (int):  HTTP status code
             - location    (str):  Location header từ redirect
     """
+    if is_his_url(url):
+        return await his_login(url, username, password, captcha=captcha)
+
     base_url = url.rstrip("/")
     for suffix in [
         "/servlet/login.validateuser",

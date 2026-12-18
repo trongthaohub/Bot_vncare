@@ -516,6 +516,13 @@ async def get_patient_sample(
     Dùng cho luồng lọc tài khoản theo tỉnh — không dựng Excel, không tải toàn bộ.
     Trả về: {success, error_kind, message, url, patients, date_label}
     """
+    from libs.his_login import is_his_url
+
+    if is_his_url(url):
+        from libs.his_patients import get_his_patient_sample
+
+        return await get_his_patient_sample(url, username, password, limit=limit)
+
     login_result = await login(url, username, password)
     if not login_result.get("success"):
         return {

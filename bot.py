@@ -19,6 +19,7 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Mess
 from database import Database
 from libs import tinh_tp as provinces
 from libs.login import login, is_retryable
+from libs.his_login import is_his_url, VNPTHIS_HOST_RE
 from libs.sel_dept import sel_dept
 from Controller.bvlaichau import export_hospital_patients_excel, get_patient_sample
 import config
@@ -118,8 +119,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"📌 <b>Gửi thông tin đăng nhập</b> theo một trong các định dạng sau:\n"
         f"• <code>bvabc.vncare.vn:username:password</code>\n"
         f"• <code>bvabc.vncare.vn username password</code>\n"
-        f"• <code>https://bvabc.vncare.vn/vnpthis:username:password</code>\n\n"
-        f"⚠️ Chỉ hỗ trợ subdomain bệnh viện của <b>vncare.vn</b> (vd: <code>bvabc.vncare.vn</code>).\n"
+        f"• <code>https://bvabc.vncare.vn/vnpthis:username:password</code>\n"
+        f"• <code>yte-lamdong.vnpthis.vn:username:password</code>\n\n"
+        f"⚠️ Hỗ trợ subdomain bệnh viện của <b>vncare.vn</b> và host HIS <b>*.vnpthis.vn</b> (vd: <code>yte-lamdong.vnpthis.vn</code>).\n"
         f"📄 Gửi file <code>.txt</code> (mỗi dòng một tài khoản) để xuất hàng loạt."
     )
     keyboard = InlineKeyboardMarkup([
@@ -176,7 +178,8 @@ async def show_hospitals_callback(update: Update, context: ContextTypes.DEFAULT_
             "ℹ️ Không cần chọn bệnh viện nữa.\n\n"
             "Gửi trực tiếp thông tin đăng nhập theo dạng:\n"
             "<code>bvabc.vncare.vn:username:password</code>\n"
-            "hoặc <code>bvabc.vncare.vn username password</code>"
+            "hoặc <code>bvabc.vncare.vn username password</code>\n"
+            "hoặc <code>yte-lamdong.vnpthis.vn:username:password</code>"
         ),
     )
 
@@ -808,10 +811,11 @@ VNCARE_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+vncare
 
 
 def normalize_vncare_url(value: str) -> str | None:
-    """Chuẩn hóa URL về dạng https://<subdomain>.vncare.vn/vnpthis.
+    """Chuẩn hóa URL về dạng https://<subdomain>.vncare.vn/vnpthis hoặc https://<host>.vnpthis.vn.
 
-    Chỉ chấp nhận host là subdomain bệnh viện của vncare.vn (vd: bvabc.vncare.vn).
-    Trả về None nếu không hợp lệ.
+    Chấp nhận subdomain bệnh viện của vncare.vn (vd: bvabc.vncare.vn) và host
+    VNPTHIS HIS *.vnpthis.vn (vd: yte-lamdong.vnpthis.vn). Trả về None nếu
+    không hợp lệ.
     """
     raw = (value or "").strip().strip("'\"<>")
     if not raw:
@@ -822,10 +826,13 @@ def normalize_vncare_url(value: str) -> str | None:
         host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
     except ValueError:
         return None
-    if not VNCARE_HOST_RE.match(host):
-        return None
-    # Mọi bệnh viện VnCare dùng chung backend /vnpthis.
-    return f"https://{host}/vnpthis"
+    if VNCARE_HOST_RE.match(host):
+        # Mọi bệnh viện VnCare dùng chung backend /vnpthis.
+        return f"https://{host}/vnpthis"
+    if VNPTHIS_HOST_RE.match(host):
+        # Host HIS VNPTHIS phục vụ trực tiếp dưới /web_his.
+        return f"https://{host}"
+    return None
 
 
 def _split_url_user_pass(line: str) -> tuple[str, str, str] | None:
@@ -943,7 +950,7 @@ def parse_account_line(line: str, default_hospital: dict = None, hospitals_map: 
 # Cho phép dán nhiều tài khoản trên 1 dòng, ngăn cách bằng dấu phẩy/chấm phẩy
 # (chỉ tách khi phần tiếp theo bắt đầu bằng URL, tránh cắt nhầm mật khẩu).
 _ENTRY_SPLIT_RE = re.compile(
-    r"\s*[,;]\s*(?=(?:https?://|[a-z0-9][a-z0-9.-]*\.vncare\.vn))",
+    r"\s*[,;]\s*(?=(?:https?://|[a-z0-9][a-z0-9.-]*\.(?:vncare\.vn|vnpthis\.vn)))",
     re.IGNORECASE,
 )
 
@@ -966,6 +973,97 @@ def parse_all_accounts(text: str, default_hospital: dict = None) -> list[dict]:
                 log.debug(f"Bỏ qua dòng không hợp lệ (thiếu URL vncare hoặc sai định dạng): {line.strip()[:80]}")
 
     return accounts
+
+
+async def _prompt_captcha_required(update, context, acc, result, status_msg):
+    """Gửi ảnh captcha HIS và chờ người dùng gõ 4 ký tự."""
+    context.user_data["pending_captcha"] = acc
+    image = result.get("captcha_image")
+    if image:
+        try:
+            await update.effective_message.reply_photo(
+                photo=io.BytesIO(image),
+                caption=(
+                    f"🔐 <b>Mã captcha ảnh</b> cho <code>{acc['username']}</code> "
+                    f"— <b>{acc['display_name']}</b>\n"
+                    f"Nhập 4 ký tự trong ảnh để tiếp tục đăng nhập."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            log.warning(f"Không gửi được ảnh captcha: {exc}")
+    await status_msg.edit_text(
+        f"🔐 <b>Cần mã captcha</b>\n"
+        f"🏥 Bệnh viện: <b>{acc['display_name']}</b>\n"
+        f"👤 Tài khoản: <code>{acc['username']}</code>\n"
+        f"Gõ 4 ký tự trong ảnh captcha vừa gửi để tiếp tục.",
+        parse_mode="HTML",
+    )
+
+
+async def _finish_single_login(result: dict, acc: dict, update: Update, context: ContextTypes.DEFAULT_TYPE, status_msg) -> None:
+    """Xử lý kết quả đăng nhập một tài khoản (kể cả captcha ảnh cần hỏi tay)."""
+    if result.get("error_kind") == "captcha_required" and result.get("captcha_image"):
+        await _prompt_captcha_required(update, context, acc, result, status_msg)
+        return
+
+    context.user_data.pop("pending_captcha", None)
+    if result.get("success"):
+        # login() có thể trả về base_url sau redirect; chỉ dùng nếu vẫn hợp lệ.
+        real_base = normalize_vncare_url(result.get("base_url") or "") or acc["url"]
+        acc_data = {
+            "url": real_base,
+            "username": acc["username"],
+            "password": acc["password"],
+            "hospital_name": acc["hospital_name"],
+            "display_name": acc["display_name"],
+        }
+        context.user_data["auth_sessions"] = [acc_data]
+        context.user_data["auth_session"] = acc_data
+
+        info_line = ""
+        if not is_his_url(real_base):
+            try:
+                dept_res = await sel_dept(url=real_base, login_result=result, db=db)
+                d_count = dept_res.get("dept_count", 0)
+                r_count = dept_res.get("room_count", 0)
+                if d_count or r_count:
+                    info_line = f"📊 Tổng số: <b>{d_count}</b> khoa | <b>{r_count}</b> phòng\n\n"
+            except Exception:
+                pass
+
+        keyboard = InlineKeyboardMarkup(DATE_OPTION_BUTTONS)
+        await status_msg.edit_text(
+            f"✅ <b>Đăng nhập thành công!</b>\n"
+            f"🏥 Bệnh viện: <b>{acc['display_name']}</b>\n"
+            f"👤 Tài khoản: <code>{acc['username']}</code>\n"
+            f"{info_line}"
+            f"📅 <b>Chọn khoảng thời gian xuất danh sách bệnh nhân:</b>",
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+        log.info(f"Login OK: {acc['display_name']} | {acc['username']} | user_id={update.effective_user.id}")
+        return
+
+    # Phân biệt sai mật khẩu với lỗi mạng để không nói sai với người dùng.
+    if is_retryable(result):
+        title = "⚠️ <b>Không kết nối được tới bệnh viện!</b>"
+        hint = "\n<i>Tài khoản chưa chắc sai. Vui lòng thử lại sau ít phút.</i>"
+    else:
+        title = "❌ <b>Đăng nhập thất bại!</b>"
+        hint = ""
+    await status_msg.edit_text(
+        f"{title}\n"
+        f"🏥 Bệnh viện: <b>{acc['display_name']}</b>\n"
+        f"👤 Tài khoản: <code>{acc['username']}</code>\n"
+        f"🔴 {result.get('message', 'Không đăng nhập được')}"
+        f"{hint}",
+        parse_mode="HTML",
+    )
+    log.warning(
+        f"Login FAIL: {acc['display_name']} | {acc['username']} | "
+        f"kind={result.get('error_kind')} | {result.get('message')}"
+    )
 
 
 async def process_accounts_input(text: str, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -995,9 +1093,11 @@ async def process_accounts_input(text: str, update: Update, context: ContextType
             "• <code>bvabc.vncare.vn:username:password</code>\n"
             "• <code>bvabc.vncare.vn username password</code>\n"
             "• <code>https://bvabc.vncare.vn/vnpthis:username:password</code>\n"
+            "• <code>yte-lamdong.vnpthis.vn:username:password</code>\n"
             "• Hàng loạt: mỗi dòng một tài khoản hoặc gửi file <code>.txt</code>\n"
             "• Lọc theo tỉnh: bấm 🔍 <b>Lọc Bệnh Viện</b> rồi gửi file <code>user:password</code>\n\n"
-            "⚠️ URL phải là subdomain bệnh viện của <b>vncare.vn</b> (vd: <code>bvabc.vncare.vn</code>).",
+            "⚠️ URL phải là subdomain của <b>vncare.vn</b> (vd: <code>bvabc.vncare.vn</code>) "
+            "hoặc host HIS <b>*.vnpthis.vn</b> (vd: <code>yte-lamdong.vnpthis.vn</code>).",
             parse_mode="HTML"
         )
         return
@@ -1011,63 +1111,8 @@ async def process_accounts_input(text: str, update: Update, context: ContextType
             f"⏳ Đang xác thực tài khoản <b>{acc['display_name']}</b> (<code>{acc['username']}</code>)...",
             parse_mode="HTML"
         )
-
         result = await login(url=acc["url"], username=acc["username"], password=acc["password"])
-
-        if result.get("success"):
-            # login() có thể trả về base_url sau redirect; chỉ dùng nếu vẫn là host vncare.
-            real_base = normalize_vncare_url(result.get("base_url") or "") or acc["url"]
-            acc_data = {
-                "url": real_base,
-                "username": acc["username"],
-                "password": acc["password"],
-                "hospital_name": acc["hospital_name"],
-                "display_name": acc["display_name"],
-            }
-            context.user_data["auth_sessions"] = [acc_data]
-            context.user_data["auth_session"] = acc_data
-
-            info_line = ""
-            try:
-                dept_res = await sel_dept(url=real_base, login_result=result, db=db)
-                d_count = dept_res.get("dept_count", 0)
-                r_count = dept_res.get("room_count", 0)
-                if d_count or r_count:
-                    info_line = f"📊 Tổng số: <b>{d_count}</b> khoa | <b>{r_count}</b> phòng\n\n"
-            except Exception:
-                pass
-
-            keyboard = InlineKeyboardMarkup(DATE_OPTION_BUTTONS)
-            await status_msg.edit_text(
-                f"✅ <b>Đăng nhập thành công!</b>\n"
-                f"🏥 Bệnh viện: <b>{acc['display_name']}</b>\n"
-                f"👤 Tài khoản: <code>{acc['username']}</code>\n"
-                f"{info_line}"
-                f"📅 <b>Chọn khoảng thời gian xuất danh sách bệnh nhân:</b>",
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            log.info(f"Login OK: {acc['display_name']} | {acc['username']} | user_id={update.effective_user.id}")
-        else:
-            # Phân biệt sai mật khẩu với lỗi mạng để không nói sai với người dùng.
-            if is_retryable(result):
-                title = "⚠️ <b>Không kết nối được tới bệnh viện!</b>"
-                hint = "\n<i>Tài khoản chưa chắc sai. Vui lòng thử lại sau ít phút.</i>"
-            else:
-                title = "❌ <b>Đăng nhập thất bại!</b>"
-                hint = ""
-            await status_msg.edit_text(
-                f"{title}\n"
-                f"🏥 Bệnh viện: <b>{acc['display_name']}</b>\n"
-                f"👤 Tài khoản: <code>{acc['username']}</code>\n"
-                f"🔴 {result.get('message', 'Không đăng nhập được')}"
-                f"{hint}",
-                parse_mode="HTML",
-            )
-            log.warning(
-                f"Login FAIL: {acc['display_name']} | {acc['username']} | "
-                f"kind={result.get('error_kind')} | {result.get('message')}"
-            )
+        await _finish_single_login(result, acc, update, context, status_msg)
         return
 
     # Xử lý đa tài khoản (nhiều hơn 1 tài khoản)
@@ -1093,7 +1138,7 @@ async def process_accounts_input(text: str, update: Update, context: ContextType
                 except Exception as e:
                     res = {"success": False, "error_kind": "network", "message": str(e)}
 
-                if res.get("success") or res.get("error_kind") == "auth":
+                if res.get("success") or res.get("error_kind") in ("auth", "captcha_required"):
                     break
                 if attempt < FILTER_RETRY:
                     await asyncio.sleep(FILTER_RETRY_DELAY * attempt)
@@ -1103,15 +1148,24 @@ async def process_accounts_input(text: str, update: Update, context: ContextType
             if acc_item["success"]:
                 real_base = normalize_vncare_url(res.get("base_url") or "") or acc_item["url"]
                 acc_item["url"] = real_base
-                try:
-                    dept_res = await sel_dept(url=real_base, login_result=res, db=db)
-                    acc_item["dept_count"] = dept_res.get("dept_count", 0)
-                    acc_item["room_count"] = dept_res.get("room_count", 0)
-                except Exception:
+                if is_his_url(real_base):
                     acc_item["dept_count"] = 0
                     acc_item["room_count"] = 0
+                else:
+                    try:
+                        dept_res = await sel_dept(url=real_base, login_result=res, db=db)
+                        acc_item["dept_count"] = dept_res.get("dept_count", 0)
+                        acc_item["room_count"] = dept_res.get("room_count", 0)
+                    except Exception:
+                        acc_item["dept_count"] = 0
+                        acc_item["room_count"] = 0
             else:
-                acc_item["message"] = res.get("message", "Đăng nhập thất bại")
+                if res.get("error_kind") == "captcha_required":
+                    acc_item["message"] = (
+                        "Host dùng captcha ảnh — gửi riêng tài khoản này để nhập mã captcha"
+                    )
+                else:
+                    acc_item["message"] = res.get("message", "Đăng nhập thất bại")
             return acc_item
 
     verified_accs = await asyncio.gather(*[_verify(a) for a in accounts])
@@ -1155,8 +1209,32 @@ async def process_accounts_input(text: str, update: Update, context: ContextType
 
 
 async def handle_credentials(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Nhận tin nhắn văn bản chứa 1 hoặc nhiều tài khoản (kèm URL vncare)."""
+    """Nhận tin nhắn văn bản chứa 1 hoặc nhiều tài khoản (kèm URL vncare/vnpthis)."""
     if not is_allowed_chat(update):
+        return
+
+    # Đang chờ người dùng gõ mã captcha ảnh của HIS → thử lại đăng nhập.
+    pending_captcha = context.user_data.pop("pending_captcha", None)
+    if pending_captcha:
+        raw_code = (update.message.text or "").strip()
+        code = "".join(ch for ch in raw_code.upper() if ch.isalnum())
+        if len(code) < 3:
+            context.user_data["pending_captcha"] = pending_captcha
+            await update.message.reply_text(
+                "🔐 Nhập mã captcha gồm 4 ký tự trong ảnh vừa gửi."
+            )
+            return
+        status_msg = await update.message.reply_text(
+            f"⏳ Đang kiểm tra mã captcha cho <code>{pending_captcha['username']}</code>...",
+            parse_mode="HTML",
+        )
+        result = await login(
+            url=pending_captcha["url"],
+            username=pending_captcha["username"],
+            password=pending_captcha["password"],
+            captcha=code,
+        )
+        await _finish_single_login(result, pending_captcha, update, context, status_msg)
         return
 
     # Đang trong luồng lọc tài khoản → chờ số lượng cần lấy
@@ -1226,6 +1304,44 @@ async def handle_document_accounts(update: Update, context: ContextTypes.DEFAULT
     await process_accounts_input(content, update, context)
 
 
+async def export_patients_any(
+    url: str,
+    username: str,
+    password: str,
+    *,
+    hospital_name: str,
+    date_option=None,
+    fetch_all: bool = True,
+    progress_callback=None,
+    stop_requested=None,
+) -> dict:
+    """Điều phối xuất Excel: HIS (``*.vnpthis.vn``) hoặc VnCare (``*.vncare.vn``)."""
+    if is_his_url(url):
+        from libs.his_patients import export_his_patients_excel
+
+        return await export_his_patients_excel(
+            url=url,
+            username=username,
+            password=password,
+            hospital_name=hospital_name,
+            date_option=date_option,
+            output_dir=".",
+            fetch_all=fetch_all,
+            progress_callback=progress_callback,
+            stop_requested=stop_requested,
+        )
+    return await export_hospital_patients_excel(
+        url=url,
+        username=username,
+        password=password,
+        hospital_name=hospital_name,
+        date_option=date_option,
+        fetch_all=fetch_all,
+        progress_callback=progress_callback,
+        stop_requested=stop_requested,
+    )
+
+
 async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Xử lý xuất dữ liệu theo khoảng thời gian cho một hoặc nhiều tài khoản."""
     query = update.callback_query
@@ -1243,11 +1359,11 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    # Chỉ xuất dữ liệu khi URL vẫn là subdomain bệnh viện của vncare.vn.
+    # Chỉ xuất dữ liệu khi URL vẫn là subdomain của vncare.vn hoặc host *.vnpthis.vn.
     vncare_sessions = [s for s in auth_sessions if normalize_vncare_url(s.get("url") or "")]
     if not vncare_sessions:
         await query.message.reply_text(
-            "❌ URL phiên đăng nhập không phải subdomain của <b>vncare.vn</b> nên không thể xuất dữ liệu.\n"
+            "❌ URL phiên đăng nhập không thuộc <b>vncare.vn</b> hoặc <b>*.vnpthis.vn</b> nên không thể xuất dữ liệu.\n"
             "Vui lòng gửi lại thông tin đăng nhập.",
             parse_mode="HTML"
         )
@@ -1301,7 +1417,7 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     pass
 
         try:
-            exp_res = await export_hospital_patients_excel(
+            exp_res = await export_patients_any(
                 url=session["url"],
                 username=session["username"],
                 password=session["password"],
@@ -1504,7 +1620,7 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
         async with export_sem:
             try:
-                exp_res = await export_hospital_patients_excel(
+                exp_res = await export_patients_any(
                     url=s["url"],
                     username=s["username"],
                     password=s["password"],
