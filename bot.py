@@ -1311,6 +1311,8 @@ async def export_patients_any(
     *,
     hospital_name: str,
     date_option=None,
+    from_date: str | None = None,
+    to_date: str | None = None,
     fetch_all: bool = True,
     progress_callback=None,
     stop_requested=None,
@@ -1325,6 +1327,8 @@ async def export_patients_any(
             password=password,
             hospital_name=hospital_name,
             date_option=date_option,
+            from_date=from_date,
+            to_date=to_date,
             output_dir=".",
             fetch_all=fetch_all,
             progress_callback=progress_callback,
@@ -1336,6 +1340,8 @@ async def export_patients_any(
         password=password,
         hospital_name=hospital_name,
         date_option=date_option,
+        from_date=from_date,
+        to_date=to_date,
         fetch_all=fetch_all,
         progress_callback=progress_callback,
         stop_requested=stop_requested,
@@ -1387,7 +1393,7 @@ async def export_date_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             f"⏳ <b>Đang thu thập và xuất danh sách bệnh nhân...</b>\n"
             f"🏥 Bệnh viện: <b>{disp_name}</b>\n"
             f"📅 Khoảng thời gian: <b>{label}</b>\n"
-            f"<i>Hệ thống đang tải dữ liệu song song qua Stored Procedure, vui lòng chờ...</i>",
+            f"<i>Hệ thống đang tải dữ liệu theo khoảng thời gian đã chọn, vui lòng chờ...</i>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⏹ Dừng và xuất phần đã tải", callback_data="export_stop")],

@@ -1,22 +1,23 @@
-"""Xuất danh sách bệnh nhân VNPTHIS HIS (``danhsachbenhnhan_ytcs``) ra Excel.
+"""Xuất danh sách bệnh nhân VNPTHIS HIS ra Excel.
 
-Dùng cho các host ``yte-*.vnpthis.vn`` (ví dụ ``yte-lamdong``): mỗi trang
-jqGrid trả ``{"total": <số trang>, "page": n, "records": <tổng dòng>,
-"rows": [...]}``. Server quét toàn bộ kết quả mỗi request nên ``rows=50000``
-là tối ưu (~25 MB/trang, 28 trang cho 1.368.754 dòng).
+Hai chế độ:
+
+* **Có khoảng thời gian** (``date_option``/``from_date``/``to_date``): lấy danh
+  sách lượt khám từ ``layds_khamdieutri_captoachove`` theo đúng khoảng ngày,
+  bổ sung hồ sơ (ngày sinh, điện thoại, địa chỉ, CMT, BHYT) qua
+  ``chitietBenhNhan_ytcs`` theo từng ``MABENHNHAN``, khử trùng theo
+  ``MA_KHAM_BENH``.
+* **Không chọn ngày**: xuất toàn bộ danh sách bệnh nhân từ
+  ``danhsachbenhnhan_ytcs`` (dedupe theo ``MA_BENHNHAN``).
 
 Luồng ghi tiết kiệm RAM:
 
 * Đăng nhập qua :func:`libs.his_login.his_login` (xử lý cả realperson lẫn
   captcha ảnh).
-* Tải trang 1 rồi các trang tiếp theo tuần tự, khử trùng theo
-  ``MA_BENHNHAN``, ghi nối tiếp ra CSV tạm (UTF-8-SIG).
-* CSV -> XLSX bằng openpyxl ``write_only``; vượt giới hạn 1.048.575 dòng dữ
-  liệu thì tách sheet ``Bệnh nhân``, ``Bệnh nhân 2``...
+* Ghi nối tiếp ra CSV tạm (UTF-8-SIG), sau đó CSV -> XLSX bằng openpyxl
+  ``write_only``; vượt giới hạn 1.048.575 dòng dữ liệu thì tách sheet
+  ``Bệnh nhân``, ``Bệnh nhân 2``...
 * XLSX > 5 MB thì nén ZIP (cùng ngưỡng với ``libs/export_excel.py``).
-
-Bộ lọc ngày (``tungaykham``/``denngaykham``) được gửi đầy đủ theo hợp đồng
-grid nhưng server HIS hiện bỏ qua — dữ liệu trả về là toàn bộ danh sách.
 """
 
 from __future__ import annotations
@@ -26,13 +27,14 @@ import csv
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import zipfile
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -42,10 +44,15 @@ logger = logging.getLogger("his.patients")
 
 DEFAULT_PATH = "/web_his/danhsachbenhnhan_ytcs"
 DEFAULT_REFERER = "/web_his/BenhNhan"
+VISIT_PAGE_PATH = "/web_his/ds_khamdieutri_captoachove"
+VISIT_PATH = "/web_his/layds_khamdieutri_captoachove"
+DETAIL_PATH = "/web_his/chitietBenhNhan_ytcs"
 DEFAULT_ROWS = 50_000
 EXCEL_MAX_ROWS = 1_048_576
 KEY = "MA_BENHNHAN"
 ZIP_THRESHOLD_MB = 5.0
+DETAIL_CONCURRENCY = 8
+VISIT_SEPARATOR = "```"
 
 DEFAULT_FILTERS: dict[str, str] = {
     "hoten": "",
@@ -67,6 +74,28 @@ DEFAULT_FILTERS: dict[str, str] = {
     "thamso820390": "0",
 }
 
+VISIT_HEADERS: list[str] = [
+    "MA_BENHNHAN",
+    "HOTEN",
+    "NGAYSINH",
+    "GIOITINH",
+    "DIENTHOAI",
+    "DIACHI",
+    "SOCMT",
+    "SOBHYT",
+    "NGAY_KB",
+    "MA_KHAM_BENH",
+    "SOPHIEUTHANHTOAN",
+    "TEN_KHOA",
+    "MA_ICD",
+    "ICD_NGUYENNHAN",
+    "TUOI",
+    "DANTOC",
+    "MIEN_PHI",
+    "CAP_CUU",
+    "TRONG_TINH",
+]
+
 _GRID_HEADERS = {
     "Accept": "application/json, text/javascript, */*; q=0.01",
     "Accept-Language": "vi-VN,vi;q=0.9",
@@ -79,27 +108,70 @@ _GRID_HEADERS = {
 
 
 class PageError(RuntimeError):
-    """Một trang jqGrid không dùng được (mạng/HTTP/HTML lỗi)."""
+    """Một trang/API HIS không dùng được (mạng/HTTP/HTML lỗi)."""
+
+
+def _parse_ddmmyyyy(value: Any) -> date | None:
+    """Đọc ngày dạng dd/mm/yyyy (có thể kèm giờ) hoặc yyyy-mm-dd."""
+    text = str(value or "").strip().split()[0] if str(value or "").strip() else ""
+    if not text:
+        return None
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _resolve_date_range(
+    date_option: Any, from_date: str | None, to_date: str | None
+) -> tuple[date, date] | None:
+    """Trả ``(từ ngày, đến ngày)`` khi có chọn thời gian, ``None`` khi xuất tất cả."""
+    opt = str(date_option).strip() if date_option is not None else ""
+    if not opt and not from_date and not to_date:
+        return None
+
+    today = datetime.now().date()
+    start: date | None = None
+    end: date | None = None
+
+    if from_date:
+        start = _parse_ddmmyyyy(from_date)
+    if to_date:
+        end = _parse_ddmmyyyy(to_date)
+
+    if start is None:
+        if opt == "today":
+            start = today
+        elif opt in {"1", "2", "3", "4", "5", "6"}:
+            # 1 -> 2021, 2 -> 2022, ..., 6 -> 2026
+            start = date(2020 + int(opt), 1, 1)
+        elif opt.isdigit() and 2021 <= int(opt) <= 2026:
+            start = date(int(opt), 1, 1)
+
+    if start is None and end is not None:
+        start = end
+    if end is None:
+        end = today
+    if start is None:
+        start = end
+    if end < start:
+        start, end = end, start
+    return start, end
 
 
 def _date_filters(
     date_option: Any, from_date: str | None, to_date: str | None
 ) -> dict[str, str]:
-    filters: dict[str, str] = {}
-    today = datetime.now()
-    den = to_date or today.strftime("%d/%m/%Y")
-    tu = from_date or ""
-    opt = str(date_option) if date_option is not None else ""
-    if not tu:
-        if opt == "today":
-            tu = today.strftime("%d/%m/%Y")
-        elif opt in {"1", "2", "3", "4", "5", "6"}:
-            # 1 -> 2021, 2 -> 2022, ..., 6 -> 2026
-            tu = f"01/01/{2020 + int(opt)}"
-    if tu:
-        filters["tungaykham"] = tu
-        filters["denngaykham"] = den
-    return filters
+    date_range = _resolve_date_range(date_option, from_date, to_date)
+    if not date_range:
+        return {}
+    start, end = date_range
+    return {
+        "tungaykham": start.strftime("%d/%m/%Y"),
+        "denngaykham": end.strftime("%d/%m/%Y"),
+    }
 
 
 def _build_query(
@@ -127,6 +199,20 @@ def _cell(value: Any) -> Any:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return value
+
+
+def _id_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def _clean_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 async def _fetch_page(
@@ -190,6 +276,188 @@ async def _fetch_page(
     raise PageError(f"trang {page}: thất bại sau {retries} lần ({last})")
 
 
+async def _fetch_dvtt(client: httpx.AsyncClient, base_url: str) -> str:
+    """Đọc mã đơn vị (dvtt) từ trang báo cáo khám điều trị của HIS."""
+    last: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            response = await client.get(
+                VISIT_PAGE_PATH,
+                headers={"Referer": f"{base_url}{DEFAULT_REFERER}"},
+            )
+        except httpx.HTTPError as exc:
+            last = exc
+            await asyncio.sleep(2 * attempt)
+            continue
+        if response.status_code != 200:
+            last = PageError(f"trang khám điều trị HTTP {response.status_code}")
+            await asyncio.sleep(2 * attempt)
+            continue
+        match = re.search(r'var\s+dvtt\s*=\s*["\'](\d+)["\']', response.text)
+        if not match:
+            match = re.search(r'dvtt\s*=\s*["\'](\d+)["\']', response.text)
+        if match:
+            return match.group(1)
+        last = PageError("không đọc được mã đơn vị (dvtt) từ trang HIS")
+        break
+    raise PageError(str(last or "không lấy được dvtt"))
+
+
+async def _fetch_visits(
+    client: httpx.AsyncClient,
+    base_url: str,
+    dvtt: str,
+    start: date,
+    end: date,
+    *,
+    retries: int = 3,
+) -> list[dict[str, Any]]:
+    """Tải danh sách lượt khám theo khoảng ngày từ HIS."""
+    arr = [
+        dvtt,
+        start.strftime("%Y-%m-%d"),
+        end.strftime("%Y-%m-%d"),
+        "0",
+        "0",
+        "0",
+        "0",
+        "200",
+        "2",
+        "-1",
+        "-1",
+    ]
+    url = VISIT_PATH + "?url=" + quote(VISIT_SEPARATOR.join(arr))
+    referer = f"{base_url}{VISIT_PAGE_PATH}"
+    last: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = await client.get(url, headers={"Referer": referer})
+        except httpx.HTTPError as exc:
+            last = exc
+            logger.warning(
+                "Danh sách khám lỗi mạng (%s), thử lại %d/%d",
+                type(exc).__name__,
+                attempt,
+                retries,
+            )
+            await asyncio.sleep(2 * attempt)
+            continue
+
+        if response.status_code != 200:
+            last = PageError(f"danh sách khám HTTP {response.status_code}")
+            if response.status_code >= 500:
+                await asyncio.sleep(2 * attempt)
+                continue
+            break
+
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            last = PageError(
+                f"danh sách khám trả về không phải JSON ({response.text[:120]!r})"
+            )
+            await asyncio.sleep(2 * attempt)
+            continue
+
+        if isinstance(payload, dict):
+            rows = payload.get("rows") or []
+        elif isinstance(payload, list):
+            rows = payload
+        else:
+            last = PageError(f"danh sách khám sai định dạng: {str(payload)[:120]}")
+            await asyncio.sleep(2 * attempt)
+            continue
+        return [row for row in rows if isinstance(row, dict)]
+
+    raise PageError(f"không tải được danh sách khám ({last})")
+
+
+async def _fetch_patient_detail(
+    client: httpx.AsyncClient,
+    base_url: str,
+    mabn: str,
+    *,
+    retries: int = 2,
+) -> dict[str, Any] | None:
+    """Lấy hồ sơ chi tiết một bệnh nhân theo mã bệnh nhân."""
+    url = (
+        DETAIL_PATH
+        + "?url="
+        + quote(VISIT_SEPARATOR.join([mabn, "", "0"]))
+    )
+    referer = f"{base_url}{DEFAULT_REFERER}"
+    for attempt in range(1, retries + 1):
+        try:
+            response = await client.get(url, headers={"Referer": referer})
+        except httpx.HTTPError:
+            if attempt < retries:
+                await asyncio.sleep(attempt)
+                continue
+            return None
+
+        if response.status_code == 200:
+            try:
+                payload = response.json()
+            except (json.JSONDecodeError, ValueError):
+                return None
+            if isinstance(payload, dict):
+                return payload
+            if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+                return payload[0]
+            return None
+
+        if response.status_code >= 500 and attempt < retries:
+            await asyncio.sleep(attempt)
+            continue
+        return None
+    return None
+
+
+def _build_visit_record(
+    visit: dict[str, Any], detail: dict[str, Any]
+) -> dict[str, Any]:
+    """Ghép một lượt khám với hồ sơ bệnh nhân thành dòng xuất Excel."""
+    gender = _clean_text(visit.get("GIOITINH"))
+    if not gender:
+        g = _clean_text(detail.get("GIOI_TINH"))
+        if g == "1":
+            gender = "Nam"
+        elif g == "0":
+            gender = "Nữ"
+        else:
+            gender = g
+
+    return {
+        "MA_BENHNHAN": (
+            _id_text(visit.get("MABENHNHAN"))
+            or _id_text(detail.get("MA_BENH_NHAN"))
+        ),
+        "HOTEN": _clean_text(detail.get("TEN_BENH_NHAN"))
+        or _clean_text(visit.get("TEN_BENH_NHAN")),
+        "NGAYSINH": _clean_text(detail.get("NGAY_SINH"))
+        or _clean_text(visit.get("NGAY_SINH")),
+        "GIOITINH": gender,
+        "DIENTHOAI": _clean_text(detail.get("SO_DIEN_THOAI")),
+        "DIACHI": _clean_text(detail.get("DIA_CHI"))
+        or _clean_text(visit.get("DIA_CHI")),
+        "SOCMT": _clean_text(detail.get("CMT_BENHNHAN")),
+        "SOBHYT": _clean_text(detail.get("SOTHE_BHYT"))
+        or _clean_text(visit.get("SO_THE_BHYT")),
+        "NGAY_KB": _clean_text(visit.get("NGAY_KB")),
+        "MA_KHAM_BENH": _clean_text(visit.get("MA_KHAM_BENH")),
+        "SOPHIEUTHANHTOAN": _clean_text(visit.get("SOPHIEUTHANHTOAN")),
+        "TEN_KHOA": _clean_text(visit.get("TEN_KHOA")),
+        "MA_ICD": _clean_text(visit.get("MA_ICD")),
+        "ICD_NGUYENNHAN": _clean_text(visit.get("ICD_NGUYENNHAN")),
+        "TUOI": _cell(visit.get("TUOI")),
+        "DANTOC": _clean_text(visit.get("DANTOC"))
+        or _clean_text(detail.get("TEN_DANTOC")),
+        "MIEN_PHI": _cell(visit.get("MIEN_PHI")),
+        "CAP_CUU": _cell(visit.get("CAP_CUU")),
+        "TRONG_TINH": _clean_text(visit.get("TRONG_TINH")),
+    }
+
+
 def _csv_to_xlsx(
     csv_path: Path,
     xlsx_path: Path,
@@ -251,6 +519,91 @@ async def _grid_client(base_url: str, cookies: dict[str, str]) -> httpx.AsyncCli
     )
 
 
+async def _finalize_csv_to_response(
+    csv_path: Path,
+    out_dir: Path,
+    hospital_name: str,
+    *,
+    written: int,
+    headers: list[str],
+    expected_records: int,
+    duplicates: int,
+    procedures: list[str],
+    partial_reason: str | None,
+    progress_callback: Callable | None,
+) -> dict[str, Any]:
+    """Chuyển CSV tạm thành XLSX (zip nếu >5MB) và trả dict kết quả cho bot."""
+    tolerance = max(10, expected_records // 1000) if expected_records else 0
+    missing = max(0, expected_records - written - duplicates)
+    if partial_reason is None and expected_records and missing > tolerance:
+        partial_reason = "api_short"
+
+    await _notify(
+        progress_callback,
+        (
+            f"📊 Đã tải <b>{written:,}</b> dòng — đang tạo file Excel "
+            "(streaming, vui lòng chờ)..."
+        ),
+    )
+
+    filename_base = f"[{hospital_name}][{written}]"
+    xlsx_name = f"{filename_base}.xlsx"
+    xlsx_path = out_dir / xlsx_name
+
+    await asyncio.to_thread(_csv_to_xlsx, csv_path, xlsx_path)
+    xlsx_size = os.path.getsize(xlsx_path)
+
+    if xlsx_size > ZIP_THRESHOLD_MB * 1024 * 1024:
+        zip_name = f"{filename_base}.zip"
+        zip_path = out_dir / zip_name
+
+        def _make_zip() -> None:
+            with zipfile.ZipFile(
+                zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6
+            ) as zf:
+                zf.write(xlsx_path, arcname=xlsx_name)
+
+        await asyncio.to_thread(_make_zip)
+        zip_size = os.path.getsize(zip_path)
+        return {
+            "success": True,
+            "file_path": str(zip_path),
+            "raw_file_path": str(xlsx_path),
+            "filename": zip_name,
+            "is_zip": True,
+            "original_size": xlsx_size,
+            "file_size": zip_size,
+            "count": written,
+            "headers": headers,
+            "total_records": written,
+            "partial": partial_reason is not None,
+            "partial_reason": partial_reason,
+            "expected_records": expected_records,
+            "missing_records": missing if partial_reason else 0,
+            "procedures_matched": procedures,
+            "duplicates_skipped": duplicates,
+        }
+
+    return {
+        "success": True,
+        "file_path": str(xlsx_path),
+        "raw_file_path": str(xlsx_path),
+        "filename": xlsx_name,
+        "is_zip": False,
+        "original_size": xlsx_size,
+        "file_size": xlsx_size,
+        "count": written,
+        "headers": headers,
+        "total_records": written,
+        "partial": partial_reason is not None,
+        "partial_reason": partial_reason,
+        "expected_records": expected_records,
+        "missing_records": missing if partial_reason else 0,
+        "procedures_matched": procedures,
+        "duplicates_skipped": duplicates,
+    }
+
+
 async def export_his_patients_excel(
     url: str,
     username: str,
@@ -269,7 +622,12 @@ async def export_his_patients_excel(
     captcha: str | None = None,
     login_result: dict | None = None,
 ) -> dict[str, Any]:
-    """Đăng nhập HIS và xuất danh sách bệnh nhân ra XLSX (zip nếu >5MB)."""
+    """Đăng nhập HIS và xuất danh sách bệnh nhân ra XLSX (zip nếu >5MB).
+
+    Khi truyền ``date_option``/``from_date``/``to_date`` (hoặc ở chế độ bot
+    luôn chọn ngày), dữ liệu được lọc đúng theo khoảng thời gian khám.
+    Không có thông tin ngày thì xuất toàn bộ danh sách bệnh nhân.
+    """
     base_url = _his_base_url(url)
     if not base_url:
         return {
@@ -293,7 +651,7 @@ async def export_his_patients_excel(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    query = _build_query(date_option, from_date, to_date)
+    date_range = _resolve_date_range(date_option, from_date, to_date)
     rows = max(1, int(rows))
 
     fd, csv_name = tempfile.mkstemp(
@@ -303,15 +661,171 @@ async def export_his_patients_excel(
     csv_path = Path(csv_name)
 
     expected_records = 0
-    total_pages = 0
     written = 0
     duplicates = 0
     partial_reason: str | None = None
-    seen: set[str] = set()
     headers: list[str] = []
 
     try:
         async with await _grid_client(base_url, cookies) as client:
+            if date_range is not None:
+                start_date, end_date = date_range
+                try:
+                    dvtt = await _fetch_dvtt(client, base_url)
+                    await _notify(
+                        progress_callback,
+                        (
+                            f"📅 HIS: đang tải danh sách khám "
+                            f"<b>{start_date.strftime('%d/%m/%Y')}</b> → "
+                            f"<b>{end_date.strftime('%d/%m/%Y')}</b>..."
+                        ),
+                    )
+                    visits = await _fetch_visits(
+                        client, base_url, dvtt, start_date, end_date
+                    )
+                except PageError as exc:
+                    logger.warning("Lỗi tải danh sách khám HIS: %s", exc)
+                    return {
+                        "success": False,
+                        "error_kind": "network",
+                        "message": f"Không tải được danh sách khám HIS: {exc}",
+                        "count": 0,
+                        "headers": VISIT_HEADERS,
+                        "total_records": 0,
+                        "procedures_matched": [],
+                    }
+
+                if not visits:
+                    return {
+                        "success": False,
+                        "error_kind": "empty",
+                        "message": (
+                            "Không có lượt khám nào trong khoảng thời gian "
+                            f"{start_date.strftime('%d/%m/%Y')} - "
+                            f"{end_date.strftime('%d/%m/%Y')}."
+                        ),
+                        "count": 0,
+                        "headers": VISIT_HEADERS,
+                        "total_records": 0,
+                        "procedures_matched": [],
+                    }
+
+                if stop_requested and stop_requested():
+                    return {
+                        "success": False,
+                        "error_kind": "stopped",
+                        "message": "Đã dừng theo yêu cầu.",
+                        "count": 0,
+                        "headers": VISIT_HEADERS,
+                        "total_records": 0,
+                        "procedures_matched": [],
+                    }
+
+                expected_records = len(visits)
+                unique_visits: list[dict[str, Any]] = []
+                seen_visits: set[str] = set()
+                for visit in visits:
+                    visit_key = _id_text(visit.get("MA_KHAM_BENH"))
+                    if not visit_key:
+                        visit_key = "|".join(
+                            [
+                                _id_text(visit.get("MABENHNHAN")),
+                                _clean_text(visit.get("NGAY_KB")),
+                            ]
+                        )
+                    if visit_key in seen_visits:
+                        duplicates += 1
+                        continue
+                    seen_visits.add(visit_key)
+                    unique_visits.append(visit)
+
+                patient_ids = list(
+                    dict.fromkeys(
+                        _id_text(v.get("MABENHNHAN"))
+                        for v in unique_visits
+                        if _id_text(v.get("MABENHNHAN"))
+                    )
+                )
+                details: dict[str, dict[str, Any]] = {}
+                if patient_ids:
+                    await _notify(
+                        progress_callback,
+                        (
+                            f"👤 Đã có <b>{len(unique_visits):,}</b> lượt khám / "
+                            f"<b>{len(patient_ids):,}</b> bệnh nhân — "
+                            "đang bổ sung hồ sơ (ngày sinh, điện thoại, địa chỉ)..."
+                        ),
+                    )
+                    sem = asyncio.Semaphore(DETAIL_CONCURRENCY)
+                    done = 0
+
+                    async def _load_detail(mabn: str) -> None:
+                        nonlocal done
+                        async with sem:
+                            info = await _fetch_patient_detail(
+                                client, base_url, mabn
+                            )
+                        if info:
+                            details[mabn] = info
+                        done += 1
+                        if done % 500 == 0 and done < len(patient_ids):
+                            await _notify(
+                                progress_callback,
+                                (
+                                    "👤 Đang bổ sung hồ sơ bệnh nhân: "
+                                    f"<b>{done:,}/{len(patient_ids):,}</b>"
+                                ),
+                            )
+
+                    await asyncio.gather(*(_load_detail(m) for m in patient_ids))
+
+                headers = list(VISIT_HEADERS)
+                with csv_path.open(
+                    "w", newline="", encoding="utf-8-sig"
+                ) as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(headers)
+                    for visit in unique_visits:
+                        mabn_key = _id_text(visit.get("MABENHNHAN"))
+                        record = _build_visit_record(
+                            visit, details.get(mabn_key) or {}
+                        )
+                        writer.writerow([_cell(record.get(col)) for col in headers])
+                        written += 1
+                partial_reason = "user_stop" if (
+                    stop_requested and stop_requested()
+                ) else None
+
+                if written <= 0:
+                    return {
+                        "success": False,
+                        "message": (
+                            "Không có dữ liệu bệnh nhân trong khoảng thời gian "
+                            "đã chọn."
+                        ),
+                        "count": 0,
+                        "headers": headers,
+                        "total_records": 0,
+                        "procedures_matched": [],
+                    }
+
+                return await _finalize_csv_to_response(
+                    csv_path,
+                    out_dir,
+                    hospital_name,
+                    written=written,
+                    headers=headers,
+                    expected_records=expected_records,
+                    duplicates=duplicates,
+                    procedures=["layds_khamdieutri_captoachove", "chitietBenhNhan_ytcs"],
+                    partial_reason=partial_reason,
+                    progress_callback=progress_callback,
+                )
+
+            # Không chọn thời gian → xuất toàn bộ danh sách bệnh nhân YTCS.
+            query = _build_query(None, None, None)
+            total_pages = 0
+            seen: set[str] = set()
             with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
                 writer = csv.writer(handle)
                 page = 1
@@ -347,7 +861,7 @@ async def export_his_patients_excel(
                                 f"📥 HIS báo <b>{expected_records:,}</b> bản ghi / "
                                 f"<b>{total_pages}</b> trang "
                                 f"(ước tính ~{total_pages * 50 / 60:.0f} phút; "
-                                "HIS bỏ qua lọc ngày — tải toàn bộ)"
+                                "đang tải toàn bộ danh sách)"
                             ),
                         )
                     elif not payload_rows:
@@ -415,75 +929,18 @@ async def export_his_patients_excel(
                 "procedures_matched": [],
             }
 
-        tolerance = max(10, expected_records // 1000) if expected_records else 0
-        missing = max(0, expected_records - written)
-        if partial_reason is None and expected_records and missing > tolerance:
-            partial_reason = "api_short"
-
-        await _notify(
-            progress_callback,
-            (
-                f"📊 Đã tải <b>{written:,}</b> dòng — đang tạo file Excel "
-                "(streaming, vui lòng chờ)..."
-            ),
+        return await _finalize_csv_to_response(
+            csv_path,
+            out_dir,
+            hospital_name,
+            written=written,
+            headers=headers,
+            expected_records=expected_records,
+            duplicates=duplicates,
+            procedures=["danhsachbenhnhan_ytcs"],
+            partial_reason=partial_reason,
+            progress_callback=progress_callback,
         )
-
-        filename_base = f"[{hospital_name}][{written}]"
-        xlsx_name = f"{filename_base}.xlsx"
-        xlsx_path = out_dir / xlsx_name
-
-        await asyncio.to_thread(_csv_to_xlsx, csv_path, xlsx_path)
-        xlsx_size = os.path.getsize(xlsx_path)
-
-        if xlsx_size > ZIP_THRESHOLD_MB * 1024 * 1024:
-            zip_name = f"{filename_base}.zip"
-            zip_path = out_dir / zip_name
-
-            def _make_zip() -> None:
-                with zipfile.ZipFile(
-                    zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6
-                ) as zf:
-                    zf.write(xlsx_path, arcname=xlsx_name)
-
-            await asyncio.to_thread(_make_zip)
-            zip_size = os.path.getsize(zip_path)
-            return {
-                "success": True,
-                "file_path": str(zip_path),
-                "raw_file_path": str(xlsx_path),
-                "filename": zip_name,
-                "is_zip": True,
-                "original_size": xlsx_size,
-                "file_size": zip_size,
-                "count": written,
-                "headers": headers,
-                "total_records": written,
-                "partial": partial_reason is not None,
-                "partial_reason": partial_reason,
-                "expected_records": expected_records,
-                "missing_records": missing if partial_reason else 0,
-                "procedures_matched": ["danhsachbenhnhan_ytcs"],
-                "duplicates_skipped": duplicates,
-            }
-
-        return {
-            "success": True,
-            "file_path": str(xlsx_path),
-            "raw_file_path": str(xlsx_path),
-            "filename": xlsx_name,
-            "is_zip": False,
-            "original_size": xlsx_size,
-            "file_size": xlsx_size,
-            "count": written,
-            "headers": headers,
-            "total_records": written,
-            "partial": partial_reason is not None,
-            "partial_reason": partial_reason,
-            "expected_records": expected_records,
-            "missing_records": missing if partial_reason else 0,
-            "procedures_matched": ["danhsachbenhnhan_ytcs"],
-            "duplicates_skipped": duplicates,
-        }
     finally:
         csv_path.unlink(missing_ok=True)
 
